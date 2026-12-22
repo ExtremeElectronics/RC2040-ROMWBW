@@ -41,4 +41,6 @@ See Compiling-custom-ROMWBW directory for more info on compiling rom files for R
 ### Note 
 Don't forget to update the RC2040.ini to reflect the new rom or img filenames. 
 
+### Details
+Much more detail for all of the options here https://extkits.co.uk/resources/pico-romwbw-resources/
 
