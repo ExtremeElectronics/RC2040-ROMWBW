@@ -15,7 +15,7 @@
 
 //define to add display
 //undefine to remove display also moves usb/uart switch to GPIO12
-//#define WithDisplay 1
+#define WithDisplay 1
 
 //define for Pico II
 #ifdef PICO_RP2350
@@ -1519,7 +1519,6 @@ void DisplayWrite(uint8_t val,uint8_t isdata){
     if (DisplayDebug)printf("\n");
 }
 
-
 uint8_t  DisplayRead(uint8_t isdata){
     if (DisplayDebug)printf("DR %i ",isdata);
     uint8_t r=0;
@@ -1547,17 +1546,12 @@ uint8_t  DisplayRead(uint8_t isdata){
 
 #endif
 
-
-static uint8_t io_read_2014(uint16_t addr)
+uint8_t io_read(int unused,uint16_t addr)
 {
-        
-
 	if (trace & TRACE_IO) printf( "read %02x\n", addr);
 	if ((addr & 0xFF) == 0xBA) return 0xCC;
 
 	addr &= 0xFF;
-
-//	if(addr==0){printf("a0\n");}
 
 	if ((addr >= 0xA0 && addr <= 0xA7) && acia && acia_narrow == 1)
 		return acia_read(acia, addr & 1);
@@ -1586,32 +1580,42 @@ static uint8_t io_read_2014(uint16_t addr)
 	return 0x78;	/* 78 is what my actual board floats at */
 }
 
-static void io_write_2014(uint16_t addr, uint8_t val, uint8_t known)
+//void io_write(uint16_t addr, uint8_t val, uint8_t known)
+void io_write(int unused, uint16_t addr, uint8_t val)
 {
 	if (trace & TRACE_IO)
 		printf( "write %02x <- %02x\n", addr, val);
+		
+	addr &= 0xFF;
 
-	if ((addr & 0xFF) == 0xBA) {
-		/* Quart */
+/*	if ((addr & 0xFF) == 0xBA) {
+		/// Quart
 		return;
 	}
-	addr &= 0xFF;
-	if ((addr >= 0xA0  && addr <= 0xA7) && acia && acia_narrow == 1)
+*/
+	if ((addr >= 0xA0  && addr <= 0xA7) && acia && acia_narrow == 1){
 		acia_write(acia, addr & 1, val);
-	else if ((addr >= 0x80 && addr <= 0x87) && acia && acia_narrow == 2)
+		return;}
+	else if ((addr >= 0x80 && addr <= 0x87) && acia && acia_narrow == 2){
 		acia_write(acia, addr & 1, val);
-	else if ((addr >= 0x80 && addr <= 0xBF) && acia && !acia_narrow)
+		return;}
+	else if ((addr >= 0x80 && addr <= 0xBF) && acia && !acia_narrow){
 		acia_write(acia, addr & 1, val);
-	else if ((addr >= 0x80 && addr <= 0x87) && sio2 )
+		return;}
+	else if ((addr >= 0x80 && addr <= 0x87) && sio2 ){
 		sio2_write(addr & 3, val);
-	else if ((addr >= 0x10 && addr <= 0x17) && ide == 1)
+		return;}
+	else if ((addr >= 0x10 && addr <= 0x17) && ide == 1){
 		my_ide_write(addr & 7, val);
-	else if (addr >= 0xA0 && addr <= 0xA7 && have_16x50)
+		return;}
+	else if (addr >= 0xA0 && addr <= 0xA7 && have_16x50){
 		uart_write(&uart[0], addr & 7, val);
+		return;}
 	else if ( (addr & 0x7F) >= 0x78 && (addr & 0x7F) <= 0x7C){
 		    uint8_t ad=(addr & 0x7F)-0x78;
 		    pmr[ad]=val; //set page register
 		    if (trace & TRACE_BANK)  printf( "BkReg %02X[%02X]\n", ad,val);
+		    return;
 		}
 	else if (addr == PIOA)PIOA_write(val);	
 	else if (addr == SPO256Port){SPO256DataOut=val;SPO256DataReady=1;}
@@ -1650,10 +1654,13 @@ static void io_write_2014(uint16_t addr, uint8_t val, uint8_t known)
 	    trace &= 0xFF;
 	    trace |= val << 8;
 	    printf("trace set to %d\n", trace);
-	}else if (!known && (trace & TRACE_UNK))
-	    printf( "Unknown write to port %04X of %02X\n", addr, val);
+	}
+	
+//	else if (!known && (trace & TRACE_UNK))
+//	    printf( "Unknown write to port %04X of %02X\n", addr, val);
 }
 
+/*
 
 void io_write(int unused, uint16_t addr, uint8_t val){
     io_write_2014(addr, val, 0);
@@ -1662,6 +1669,7 @@ void io_write(int unused, uint16_t addr, uint8_t val){
 uint8_t io_read(int unused, uint16_t addr){
     return io_read_2014(addr);
 }
+*/
 
 static void poll_irq_event(void){
     if (acia)acia_check_irq(acia);
@@ -2517,7 +2525,7 @@ void main(void)
         uint32_t romsize = 0x80000; //512 K
         char temp[250];
 	
-	int SerialType =0; //ACIA=0 SIO=1
+	int SerialType =0; //ACIA=0 SIO=1 16x50=2
 
         char RomTitle[200];
 
@@ -2658,9 +2666,6 @@ void main(void)
 //########################################### End of INI Parser ###########################
 
 //init PIO
-//    printf("Init NEO-PIXELS PIN %i\n",PIXEL_PIN);
-//    sleep_ms(100);
-
         if(PIOA<256){
           PIOA_init();
         }
@@ -2764,22 +2769,46 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
   	    //SIO
 	    sio2 = 0;
 	    sio2_input = 0;
+	    //16x50
+	    have_16x50 = 0;
 	    //ACIA
 	    have_acia = 1;
 	    indev = INDEV_ACIA;
             acia_narrow = 0;
             PrintToSelected("\rACIA selected\n\r",1);
-        }else{
+        }
+        if(SerialType==1){
             //SIO enable 
           
             //SIO
             sio2 = 1;
             sio2_input = 1;
             indev = INDEV_SIO;
+            //16x50
+            have_16x50 = 0;
             //ACIA
             have_acia = 0;
             acia_narrow = 0;
             PrintToSelected("\rSIO selected\n\r",1);
+        }
+        if(SerialType==2){
+            //16x50 enable
+            
+  	    //SIO
+	    sio2 = 0;
+	    sio2_input = 0;
+	    //16x50
+	    have_16x50 = 1;
+	    //ACIA
+	    have_acia = 0;
+	    indev = INDEV_16C550A;
+            acia_narrow = 0;
+            PrintToSelected("\rACIA selected\n\r",1);
+        
+        }
+        if(SerialType>2){
+            sprintf(RomTitle,"\nSerial Type Invalid %i \n\r",SerialType);
+            PrintToSelected(RomTitle,1);
         }
         
         sprintf(RomTitle,"\nCPM/IDE 0 File:'%s' '%s' \n\r",idepath,idepathi);
@@ -2812,7 +2841,7 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
         }
 
         have_ctc = 0;
-        have_16x50 = 0;
+//        have_16x50 = 0;
 
   	if (ide == 1 ) {
 		ide0 = ide_allocate("cf");
@@ -2918,8 +2947,8 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
 		    for (j = 0; j < IoTimeShare; j++) { Z80ExecuteTStates(&cpu_z80, (tstate_steps + 5)/ 10);	}
 
 		    if (acia) acia_timer(acia);
-		    if (sio2) sio2_timer();
-		    if (have_16x50) uart_event(&uart[0]);
+		    else if (sio2) sio2_timer();
+		    else if (have_16x50) uart_event(&uart[0]);
 		}
 		
 		//fake USB char in interrupts
