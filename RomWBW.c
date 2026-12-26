@@ -15,7 +15,7 @@
 
 //define to add display
 //undefine to remove display also moves usb/uart switch to GPIO12
-#define WithDisplay 1
+//#define WithDisplay 1
 
 //define for Pico II
 #ifdef PICO_RP2350
@@ -24,6 +24,23 @@
 //only available on 2350 due to RAM
 #define FFS_ENABLE 1
 #endif
+
+#ifdef RCROMWBW 
+#pragma message("RCROMWBW defined")
+#endif
+
+#ifdef PICO_RP2350
+#pragma message ("PICO_RP2350 defined")
+#endif
+
+
+#ifdef WithDisplay
+#pragma message("WithDisplay defined")
+#endif
+
+
+
+
 
 #include <stdio.h>
 
@@ -65,11 +82,15 @@
 
 #include "CTS256_AL2.c"
 
-
 //ide file handles
 FIL fili;
 FIL fild;
 FIL fild1;
+
+#define INIFILENAMELEN 25
+
+//sd_ini
+char ini_name[INIFILENAMELEN]="rc2040.ini";
 
 //serial file transfer
 #include "serialfile.h"
@@ -132,8 +153,6 @@ uint8_t AlloCBuffer[ALLOCBUFFMAX];
 volatile static uint16_t allophoneIn=0;
 volatile static uint16_t allophoneOut=0;
 
-
-
 //Beep
 #include "midiNotes.h"
 uint8_t BeepPort=0x29;
@@ -191,11 +210,20 @@ uint8_t ram[rampages][pagesize]; //128k
 
 static uint8_t overridejumpers=0; //take address from ini if set in ini
 
+//pre calculated offsets
+uint32_t bkXpagesize[255];
+
+
 //Set ROM Base ADDRESS
 const uint8_t *rom = (const uint8_t *) (XIP_BASE + FLASH_TARGET_OFFSET);
 
 //page memory registers maps registers on 512rma/512rom card
 uint8_t pmr[5]={0,0,0,0,0}; // 0x78-0x7c
+
+// classic ram 32K paging
+uint8_t classic_ram=0; //enable classic ram
+uint8_t romdisable=0; // rom toggle
+uint8_t rombank=0; //low 3 bits a13-a15 for rom selection
 
 /* use stdio for errors via usb uart */
 /* use 0=UART or 1=USB for serial comms */
@@ -377,13 +405,11 @@ static unsigned int nbytes;
 
 uint32_t getTotalHeap(void) {
    extern char __StackLimit, __bss_end__;
-   
    return &__StackLimit  - &__bss_end__;
 }
 
 uint32_t getFreeHeap(void) {
    struct mallinfo m = mallinfo();
-
    return getTotalHeap() - m.uordblks;
 }
 
@@ -408,6 +434,27 @@ static void z80_vardump(void)
 
 //################################################### Memory access #############################################
 
+//toggle classic ram paging 32K pages
+static void toggle_rom(uint8_t rd)
+{
+//        romdisable=!romdisable;
+        if (rd == 0) {
+                pmr[0]=0;  //16k rom 0000-3fff
+                pmr[1]=1;  //16k rom 4000-7fff
+                pmr[2]=34; //16k ram 8000-bfff
+                pmr[3]=35; //16k ram c000-ffff
+                pmr[4]=1; //paging on
+                if (trace & TRACE_ROM) printf( "[ROM out(disabled)]\n");
+        } else {
+                pmr[0]=32; //16k rom 0000-3fff
+                pmr[1]=33; //16k rom 4000-7fff
+                pmr[2]=34; //16k ram 8000-bfff
+                pmr[3]=35; //16k ram c000-ffff
+                pmr[4]=1; //paging on
+                if (trace & TRACE_ROM) printf( "[ROM in(enabled) ATTEMPTED  ]\n");
+        }
+}
+
 
 static uint8_t mem_read0(uint16_t addr)
 {
@@ -417,23 +464,23 @@ static uint8_t mem_read0(uint16_t addr)
       uint8_t pn=(addr>>14) & 3; //top 2 lines select 16k address space
       uint8_t bk=pmr[pn]; // get bank number
       if (bk<32){ //if bank<32 its rom
-            r=rom[bk*pagesize+pa];  //rom[bk][pa];
-            if (trace & TRACE_BANK)  printf( "B%02X(%04X)-", bk,pa);
-            if (trace & TRACE_ROM)  printf( "RO%04X[%02X]\n", addr, r);
-          
+//            r=rom[bk*pagesize+pa];  //rom[bk][pa];
+            r=rom[bkXpagesize[bk]+pa]; //rom[bk][pa]; faster ?
+            if(trace){
+                if (TRACE_BANK)  printf( "B%02X(%04X)-", bk,pa);
+                if (TRACE_ROM)  printf( "RO%04X[%02X]\n", addr, r);
+            }
       }else{//if bank greater than or = to 32 its ramf
-//          if(bk>=0x3e){
-
-//          }else{
               if(bk-32>rampages){
 		  printf("\n******* Ram bank read fail  B%02X(%04X) ********\n", bk,pa);
 		     r=0;
 		  }else{
 		     r=ram[bk-32][pa];
-		     if (trace & TRACE_BANK)  printf( "B%02X(%04X)-", bk,pa);
-		     if (trace & TRACE_MEM)  printf( "RA%04X[%02X]\n", addr, r);
+		     if(trace){ 
+		         if (TRACE_BANK)  printf( "B%02X(%04X)-", bk,pa);
+		         if (TRACE_MEM)  printf( "RA%04X[%02X]\n", addr, r);
+	             }
               }
-//          }
       }
    }else{ //not banked, all point to bank 0 (rom)
       r=rom[pa];
@@ -444,14 +491,12 @@ static uint8_t mem_read0(uint16_t addr)
 
 void mem_write0(uint16_t addr, uint8_t val)
 {
-   uint8_t r;
+//   uint8_t r;
    if (pmr[4]>0){
       uint8_t pn=(addr>>14) & 3; //top 2 lines select 16k address space
       uint16_t pa=addr & 0x3fff;  //bottom 14 lines select address within that bank
       uint8_t bk=pmr[pn]; // get bank number
       if(bk>=32){ //if bank >32 its ram
-//         if(bk>=0x3e){
-//         }else{ 
             if(bk-32>rampages){
                 printf("\n******* Ram bank write fail  B%02X(%04X) ********\n", bk,pa);
             }else{
@@ -459,14 +504,12 @@ void mem_write0(uint16_t addr, uint8_t val)
                if (trace & TRACE_BANK)  printf( "B%02X-", bk);
                if (trace & TRACE_MEM)  printf( "W%04X[%02X]\n", addr, val);
             }   
-//         }    
       }	      
       // if its <32 its rom and im not going to try to write to it, so nar...
    }else{
       // if banking not enabled its all rom so who cares :) 
    }
-
-      
+    
 }
 
 uint8_t do_mem_read(uint16_t addr, int quiet){
@@ -1611,11 +1654,16 @@ void io_write(int unused, uint16_t addr, uint8_t val)
 	else if (addr >= 0xA0 && addr <= 0xA7 && have_16x50){
 		uart_write(&uart[0], addr & 7, val);
 		return;}
-	else if ( (addr & 0x7F) >= 0x78 && (addr & 0x7F) <= 0x7C){
+	else if ( (classic_ram==0) && ((addr & 0x7F) >= 0x78) && ((addr & 0x7F) <= 0x7C) ){
+	        // 16K paging for WBW
 		    uint8_t ad=(addr & 0x7F)-0x78;
 		    pmr[ad]=val; //set page register
 		    if (trace & TRACE_BANK)  printf( "BkReg %02X[%02X]\n", ad,val);
 		    return;
+		}
+	else if ((classic_ram==1) && ((addr & 0x7F) >= 0x38) && ((addr & 0x7F) <= 0x3F) ){
+	        // 32K paging toggle for classic
+                toggle_rom(romdisable=!romdisable);
 		}
 	else if (addr == PIOA)PIOA_write(val);	
 	else if (addr == SPO256Port){SPO256DataOut=val;SPO256DataReady=1;}
@@ -1659,17 +1707,6 @@ void io_write(int unused, uint16_t addr, uint8_t val)
 //	else if (!known && (trace & TRACE_UNK))
 //	    printf( "Unknown write to port %04X of %02X\n", addr, val);
 }
-
-/*
-
-void io_write(int unused, uint16_t addr, uint8_t val){
-    io_write_2014(addr, val, 0);
-}
-
-uint8_t io_read(int unused, uint16_t addr){
-    return io_read_2014(addr);
-}
-*/
 
 static void poll_irq_event(void){
     if (acia)acia_check_irq(acia);
@@ -1718,6 +1755,9 @@ void init_pico_uart(void){
     irq_set_exclusive_handler(UART0_IRQ,intUARTcharwaiting );
     irq_set_enabled(UART0_IRQ, true);
     
+    //clear buffer
+    charinUART=0;
+    charoutUART=0;
     // Now enable the UART to send interrupts - RX only
     uart_set_irq_enables(UART_ID, true, false);
 
@@ -1785,6 +1825,7 @@ uint32_t CksumFlash(uint32_t romsize){
     return c;
 }
 
+
 void ReadSdToFlash(FRESULT fr,const char * filename,int readsize){
     uint32_t fto=FLASH_TARGET_OFFSET;
     uint8_t buffer[FLASH_SECTOR_SIZE];
@@ -1818,6 +1859,51 @@ void ReadSdToFlash(FRESULT fr,const char * filename,int readsize){
    }
    f_close(&fil);   
 }
+
+void ReadSdToFlashOffs(FRESULT fr,const char * filename,int readsize,int readOff){
+    uint32_t fto=FLASH_TARGET_OFFSET;
+    uint8_t buffer[FLASH_SECTOR_SIZE];
+    FIL fil;
+    fr = f_open(&fil, filename, FA_READ);
+    if (FR_OK != fr && FR_EXIST != fr){
+        panic("\nf_open(%s) error READ ROM : (%d)\n", filename, fr);
+    }else{
+      int a,b;
+      char c;
+      UINT br;
+      
+      if(readOff>0){
+         uint16_t dread=0;
+         while(dread<readOff){
+           fr=f_read(&fil, &buffer, FLASH_SECTOR_SIZE, &br);
+           dread+=br;
+         }
+      }
+      
+      printf("\nWriting to Flash!(Ah-ah) at 0x%x for 0x%x, in 0x%x chunks \n",fto,readsize,FLASH_SECTOR_SIZE);
+      for(a=0;a<readsize;a+=FLASH_SECTOR_SIZE){
+          fr = f_read(&fil, &buffer, FLASH_SECTOR_SIZE, &br);
+          b++;
+          if((b & 0x3)==0){
+              if(b>0x20){
+                  b=0;
+                  printf("|");
+              }else{
+                  printf(".");
+              }
+          }
+          uint32_t ints = save_and_disable_interrupts();
+          flash_range_erase(fto, FLASH_SECTOR_SIZE);
+          flash_range_program(fto, buffer, FLASH_SECTOR_SIZE);
+          restore_interrupts (ints);
+          fto+=FLASH_SECTOR_SIZE;
+      }    
+      printf("\n");
+   }
+   f_close(&fil);   
+}
+
+
 
 uint32_t ReadRomCsum(void){
     uint32_t c;
@@ -2008,22 +2094,12 @@ void DumpFlashRom(unsigned int FromAddr, int dumpsize,FRESULT fr){
   }
 }
 
-int GetSwitches(){
+
+void Init_Switches(){
 //serial port selection swithch
     gpio_init(SERSEL);
     gpio_set_dir(SERSEL,GPIO_IN);
     gpio_pull_up(SERSEL);
-
-    sleep_ms(1); //wait for io to settle.
-
-    int v=0;
-    if (gpio_get(SERSEL)==1){
-        UseUsb=1;
-    }else{
-        UseUsb=0;
-    }
-
-//and buttons and an LED too.
 
 //setup DUMP gpio
     gpio_init(DUMPBUT);
@@ -2039,6 +2115,20 @@ int GetSwitches(){
     gpio_init(AUXBUT);
     gpio_set_dir(AUXBUT,GPIO_IN);
     gpio_pull_up(AUXBUT);
+
+
+}
+
+int GetSwitches(){
+//serial port selection swithch
+    sleep_ms(1); //wait for io to settle.
+
+    int v=0;
+    if (gpio_get(SERSEL)==1){
+        UseUsb=1;
+    }else{
+        UseUsb=0;
+    }
 
     return 0;
 }
@@ -2488,15 +2578,142 @@ uint32_t looptest=0;
            DisplayDDBuffer();
        }
 #endif
-/*
-       looptest++;
-       if(looptest>10000000){
-           printf(".");
-           looptest=0;
-       }  	
-*/
        tight_loop_contents();
   }
+}
+
+
+//#######################################################################################################
+//#                                      INI Selection                                                  #
+//#######################################################################################################
+
+int sdls(const char *dir,const char * search,char  inifiles[20][INIFILENAMELEN]) {
+    int filecnt=0;
+    char cwdbuf[FF_LFN_BUF] = {0};
+    FRESULT fr; // Return value
+    char const *p_dir;
+    char temp[100];
+
+    p_dir = dir;
+//    printf("%s files %s\n",search, p_dir);
+    printf("Ini Files:\n");
+    DIR dj;      // Directory object
+    FILINFO fno; // File information
+    memset(&dj, 0, sizeof dj);
+    memset(&fno, 0, sizeof fno);
+    fr = f_findfirst(&dj, &fno, p_dir, search);
+    if (FR_OK != fr) {
+        printf("f_findfirst error: (%d)\n",  fr);
+        return 0;
+    }
+    while ((fr == FR_OK) && (fno.fname[0]) && (filecnt<=10)) { /// Repeat while an item is found
+        // Create a string that includes the file name, the file size and the
+        sprintf(temp,"%i) %s\n\r", filecnt+1, fno.fname, fno.fsize);
+        PrintToSelected(temp,3);
+        snprintf(inifiles[filecnt],20,"%s",fno.fname);
+        filecnt++;
+        fr = f_findnext(&dj, &fno); // Search for next item
+    }
+    f_closedir(&dj);
+    return filecnt++;
+}
+
+void MultipleIni(void){
+    char temp[200];
+    sleep_ms(1000);
+    printf("\n\n----------------------------------------------\n\r");
+    
+    char inifiles[20][INIFILENAMELEN];
+    int nf=0;
+    nf=sdls("/","*.ini",inifiles);
+    //    printf("\nFiles:%i\n",nf);
+    if(nf==0){
+    	sprintf(temp,"\n\r ******** HALTED - No Ini Files found ***********\n\n\n");
+    	PrintToSelected(temp,3);
+    	sleep_ms(1000);
+    	while(1); 
+    }
+    if(nf==1){
+        sprintf(ini_name,"%s",inifiles[0]);
+    }	
+    if(nf>1){
+    	//multiple ini files found.
+	//check for LastInI    	
+ 	FIL fil;
+        UINT br;
+        FRESULT fr;
+        uint8_t OK=1;
+        char LastINIContent[INIFILENAMELEN];
+        uint8_t LastINILen=0;
+
+        //is AUX pressed
+        if(gpio_get(AUXBUT)==0){
+            sleep_ms(1);
+            if(gpio_get(AUXBUT)==0){
+                f_unlink("LastIni");
+                printf("\r\nLastIni Deleted\n");   
+            }
+        }
+
+
+	if (SDFileExists("LastIni")){
+	   //check that that inifile exists
+	    fr = f_open(&fil, "LastIni", FA_READ); //FA_WRITE
+            if (FR_OK == fr){
+               fr = f_read(&fil, &LastINIContent, INIFILENAMELEN, &br);
+               f_close(&fil);
+               LastINIContent[br]=0;
+               LastINILen=br;     
+            }else{
+               printf("\n\rCan't read LastINI\n");
+               OK=0;
+            }
+               
+	  //use contents of last ini
+	   if (OK && SDFileExists(LastINIContent)){
+	       //load from last ini
+	       sprintf(temp,"\n\rLoading From Last INI %s\n",LastINIContent);
+               PrintToSelected(temp,3);
+               sprintf(ini_name,"%s",LastINIContent);
+               return;
+           }else{
+               printf("\n\r LastIniContent \"%s\" is not a valid inifile, or file doesn't exist\n",LastINIContent);
+               OK=0;
+           }
+           
+        }   
+	//select inifile    	
+            sprintf(temp,"\r\nSelect 1-%i: ",nf);
+            PrintToSelected(temp,3);
+            char cx=0;
+            int xn=0;
+
+            //wait for selection
+            while(xn==0 || xn>nf){
+                cx=getchar_timeout_us(0);
+                if(testUARTcharwaiting()) cx=getUARTcharwaiting();
+                if(cx<'1' || cx>'9'){
+                    xn=0;
+                }else{
+                    xn=cx-'0';
+                }  
+            }
+                          
+            sprintf(temp,"\r\nLoading %i %s\n",nf,inifiles[xn-1]);
+            PrintToSelected(temp,3);
+            sprintf(ini_name,"%s",inifiles[xn-1]);
+
+            //write last ini
+            fr = f_open(&fil, "LastIni", FA_CREATE_ALWAYS | FA_WRITE); //FA_WRITE
+            fr = f_write(&fil, &ini_name, strlen(ini_name), &br);
+            f_close(&fil);
+        //}
+    }
+    
+    printf("\n\n----------------------------------------------\n\n\r");
+
+
+
 }
 
 
@@ -2504,8 +2721,6 @@ uint32_t looptest=0;
 //#######################################################################################################
 //#                                      MAIN                                                           #
 //#######################################################################################################
-
-
 
 void main(void)
 {
@@ -2529,7 +2744,6 @@ void main(void)
 
         char RomTitle[200];
 
-        
 //over clock done in ini parcer now
         set_sys_clock_khz(250000, true);
 
@@ -2554,11 +2768,14 @@ void main(void)
         printf("\nDone\n");
 #endif           
            
-                
 //init uart
         init_pico_uart();
         sprintf(RomTitle,"\n %c[2J \n\n\rUART INIT OK \n\r",27);
         uart_puts(UART_ID,RomTitle);
+        
+//ino switches and buttons
+	Init_Switches();        
+
 
 // mount SD Card        
         FATFS fs;
@@ -2585,7 +2802,7 @@ void main(void)
         
 // inifile parse
 	dictionary * ini ;
-	char       * ini_name ;
+//	char       * ini_name ;
         const char  *   s ;
         const char * inidesc;
                 
@@ -2593,90 +2810,104 @@ void main(void)
         int jpc;
         int iscf=0;
 
-       	ini_name = "rc2040.ini";
+        //check for multiple ini's and choose one
+       	MultipleIni();
 	
 	if (SDFileExists(ini_name)){
-	  sprintf(temp,"Ini file %s Exists Loading ... \n\r",ini_name);
-	  PrintToSelected(temp,1);
+  	    sprintf(temp,"Ini file %s Exists Loading ... \n\r",ini_name);
+	    PrintToSelected(temp,3);
+
+
+//Get switches and select UART default from switches
+        GetSwitches();	
+
 
 //########################################### INI Parser ######################################		
-	  ini = iniparser_load(fr, ini_name);
-	  //iniparser_dump(ini, stdout);
+	    ini = iniparser_load(fr, ini_name);
+	    //iniparser_dump(ini, stdout);
 	  
-	  //override Jumpers
-          overridejumpers=iniparser_getint(ini, "ROM:ovjump", 0);
+	    //override Jumpers
+            overridejumpers=iniparser_getint(ini, "ROM:ovjump", 0);
 
-	  // ROMfile from ini
-	  romfile = iniparser_getstring(ini, "ROM:romfile", romfile);
-	  romsize = iniparser_getint(ini, "ROM:romsize", 0x2000);
+	    // ROMfile from ini
+	    romfile = iniparser_getstring(ini, "ROM:romfile", romfile);
+	    romsize = iniparser_getint(ini, "ROM:romsize", 0x2000);
 
-	  // start at
-	  jpc = iniparser_getint(ini, "ROM:jumpto", 0);
+	    // start at
+	    jpc = iniparser_getint(ini, "ROM:jumpto", 0);
 
-          // Use Ide
-	  ide = iniparser_getint(ini, "IDE:ide",1);
+	    // enable classic ram addressing
+	    classic_ram = iniparser_getint(ini, "ROM:classic", 0);
+	    rombank=0;
+            if (iniparser_getint(ini, "ROM:a13", 0)) rombank+=1;
+            if (iniparser_getint(ini, "ROM:a14", 0)) rombank+=2;
+            if (iniparser_getint(ini, "ROM:a15", 0)) rombank+=4;
+
+            // Use Ide
+	    ide = iniparser_getint(ini, "IDE:ide",1);
 	  
-	  // IDE cf file
-	  iscf = iniparser_getint(ini, "IDE:iscf", iscf);
+	    // IDE cf file
+	    iscf = iniparser_getint(ini, "IDE:iscf", iscf);
 	  
-	  idepathi = iniparser_getstring(ini, "IDE:idefilei", "");
-	  idepath = iniparser_getstring(ini, "IDE:idefile", idepath);
-	  idepath1 = iniparser_getstring(ini, "IDE:idefile1", "");
+	    idepathi = iniparser_getstring(ini, "IDE:idefilei", "");
+	    idepath = iniparser_getstring(ini, "IDE:idefile", idepath);
+	    idepath1 = iniparser_getstring(ini, "IDE:idefile1", "");
 	  
-	  // USB or UART
-	  UseUsb = iniparser_getint(ini, "CONSOLE:port", UseUsb);
+	    // USB or UART
+	    UseUsb = iniparser_getint(ini, "CONSOLE:port", UseUsb);
 
-	  // ACIA /SERIAL
-          SerialType = iniparser_getint(ini, "EMULATION:serialtype",0 );
+	    // ACIA /SERIAL
+            SerialType = iniparser_getint(ini, "EMULATION:serialtype",0 );
           
-          // ININAME
-          inidesc = iniparser_getstring(ini, "EMULATION:inidesc","Default ini" );
-          sprintf(temp,"INI Description: %s \n\r",inidesc,1);
-          PrintToSelected(temp,1);
+            // ININAME
+            inidesc = iniparser_getstring(ini, "EMULATION:inidesc","Default ini" );
+            sprintf(temp,"INI Description: %s \n\r",inidesc,1);
+            PrintToSelected(temp,1);
 
-          // Trace enable from inifile
-	  trace = iniparser_getint(ini, "DEBUG:trace",0 );
-	  watch = iniparser_getint(ini, "DEBUG:watch",0 );
+            // Trace enable from inifile
+	    trace = iniparser_getint(ini, "DEBUG:trace",0 );
+	    watch = iniparser_getint(ini, "DEBUG:watch",0 );
 
-	  // PORT
-	  PIOA = iniparser_getint(ini, "PORT:pioa",0 );
+	    // PORT
+	    PIOA = iniparser_getint(ini, "PORT:pioa",0 );
 
-	  SPO256Port = iniparser_getint(ini, "PORT:spo256",SPO256Port );
-	  SPO256FreqPort = iniparser_getint(ini, "PORT:spo256freq",SPO256FreqPort );
-	  CTS256Port = iniparser_getint(ini, "PORT:cts256",CTS256Port );
-	  BeepPort = iniparser_getint(ini, "PORT:beep",BeepPort );
-	  NeoPixelPort = iniparser_getint(ini,"PORT:Neo", NeoPixelPort);
+	    SPO256Port = iniparser_getint(ini, "PORT:spo256",SPO256Port );
+	    SPO256FreqPort = iniparser_getint(ini, "PORT:spo256freq",SPO256FreqPort );
+	    CTS256Port = iniparser_getint(ini, "PORT:cts256",CTS256Port );
+	    BeepPort = iniparser_getint(ini, "PORT:beep",BeepPort );
+	    NeoPixelPort = iniparser_getint(ini,"PORT:Neo", NeoPixelPort);
 #ifdef WithDisplay
-          DisplayRegPort = iniparser_getint(ini,"PORT:DisplayReg",DisplayRegPort);
-          DisplayDataPort= iniparser_getint(ini,"PORT:DisplayData",DisplayDataPort);
+            DisplayRegPort = iniparser_getint(ini,"PORT:DisplayReg",DisplayRegPort);
+            DisplayDataPort= iniparser_getint(ini,"PORT:DisplayData",DisplayDataPort);
 #endif
 
           // Overclock
-	  overclock = iniparser_getint(ini, "SPEED:overclock",0 );
-	  if (overclock>0){
+	    overclock = iniparser_getint(ini, "SPEED:overclock",0 );
+	    if (overclock>0){
 	        sprintf(temp,"Overclock to %i000\n\r",overclock,1);
 	        PrintToSelected(temp,1);
 	  	set_sys_clock_khz(overclock*1000, true);
-          }
+            }
 
 	  //iniparser_freedict(ini); // cant free, settings are pointed to dictionary.
 
-	  PrintToSelected("Loaded INI\n\r",1);	
+  	    PrintToSelected("Loaded INI\n\r",1);	
 
 //########################################### End of INI Parser ###########################
 
 //init PIO
-        if(PIOA<256){
-          PIOA_init();
-        }
+            if(PIOA<256){
+              PIOA_init();
+            }
 
-
-//Get switches and select UART from switches
-        GetSwitches();	
 	
         }else{
-            uart_puts(UART_ID,"No  \n\r");
-            printf("SD INIT OK \n\r",1);
+        //        uart_puts(UART_ID,"No  \n\r");
+        //        printf("SD INIT OK \n\r",1);
+            sprintf(temp,"\rIni file %s DOES NOT EXIST or cant be loaded \n\r\n\rHALTED\n\n\r ",ini_name);
+            PrintToSelected(temp,3);
+            sleep_ms(1);
+            while(1);
         }
         
         flash_led(200);
@@ -2691,26 +2922,19 @@ void main(void)
         }
 
         if(UseUsb==3){
-           printf("##ABORT##  Serial default NOT selected\n");
-           while(1);
+            printf("##ABORT##  Serial default NOT selected\n");
+            while(1);
         }else{
             if(UseUsb==1){   
-    	        printf("Default Serial USB\n"); 
+    	        printf("Default Serial USB\n");
+    	        PrintToSelected("Serial output sent to USB serial port from here on.\n\r",3); 
     	    }else{
-	        printf("Default Serial UART\n");
+	        PrintToSelected("Serial output sent to UART serial port from here on.\n\r",3);
 	    }
        }
 
 
-
-
-//compiled time
-	printf("\n\rCompiled %s %s\n",__DATE__,__TIME__);
-
 // Output Decided on serial port so from here on Print only to that post
-
-
-
 
 //chip detect
      char chip[8]="??????";
@@ -2755,6 +2979,8 @@ sprintf(RomTitle, "\n\r  | |_______|        eXtkits    WBW   |");PrintToSelected
 sprintf(RomTitle, "\n\r _|___________________________________|_");PrintToSelected(RomTitle,0);
 sprintf(RomTitle, "\n\r|_______________________________________| \n\r\n\r");PrintToSelected(RomTitle,0);
 sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);                                                                              
+//compiled time
+sprintf(RomTitle,"\n\rCompiled %s %s\n",__DATE__,__TIME__);PrintToSelected(RomTitle,0);
 
 // memory free
 	printf("Total Heap %i\n",getTotalHeap());
@@ -2765,13 +2991,9 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
 
 	if (SerialType==0){
   	    //ACIA enable 
-  	  
-  	    //SIO
 	    sio2 = 0;
 	    sio2_input = 0;
-	    //16x50
 	    have_16x50 = 0;
-	    //ACIA
 	    have_acia = 1;
 	    indev = INDEV_ACIA;
             acia_narrow = 0;
@@ -2779,31 +3001,23 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
         }
         if(SerialType==1){
             //SIO enable 
-          
-            //SIO
             sio2 = 1;
             sio2_input = 1;
             indev = INDEV_SIO;
-            //16x50
             have_16x50 = 0;
-            //ACIA
             have_acia = 0;
             acia_narrow = 0;
             PrintToSelected("\rSIO selected\n\r",1);
         }
         if(SerialType==2){
             //16x50 enable
-            
-  	    //SIO
 	    sio2 = 0;
 	    sio2_input = 0;
-	    //16x50
 	    have_16x50 = 1;
-	    //ACIA
 	    have_acia = 0;
 	    indev = INDEV_16C550A;
             acia_narrow = 0;
-            PrintToSelected("\rACIA selected\n\r",1);
+            PrintToSelected("\r16x50 selected\n\r",1);
         
         }
         if(SerialType>2){
@@ -2811,6 +3025,7 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
             PrintToSelected(RomTitle,1);
         }
         
+        //CPM details
         sprintf(RomTitle,"\nCPM/IDE 0 File:'%s' '%s' \n\r",idepath,idepathi);
         PrintToSelected(RomTitle,1);
 
@@ -2818,8 +3033,7 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
             sprintf(RomTitle,"CPM/IDE 1 File:'%s' '%s' \n\r",idepath1,idepathi);
             PrintToSelected(RomTitle,1);
         }
-        
-        
+                
         extern char __flash_binary_start;  // defined in linker script
         extern char __flash_binary_end;    // defined in linker script
         uintptr_t start = (uintptr_t) &__flash_binary_start;
@@ -2829,19 +3043,39 @@ sprintf(RomTitle, "\n\r    ");PrintToSelected(RomTitle,0);
         sprintf(RomTitle,"Checking: '%s' against FLASH! (Ahrrrr)\n\r",romfile);
         PrintToSelected(RomTitle,1);
         
-// copmare flash rom with cksum on flash, and compare first 1k of romfile with flash
+// compare flash rom with cksum on flash, and compare first 1k of romfile with flash
 // reload flash is mismatch
         uint32_t c;
         if ((CksumFlash(romsize)!=ReadRomCsum()) || CompareFlashToSDROM(romfile)==0){
-            printf("ROM doesn't match %s on SD reloading ROM\n",romfile);	
-            sprintf(RomTitle,"Loading: '%s' for 0x%X bytes from FLASH! (Ahrrrr)\n\r",romfile,romsize);
-	    ReadSdToFlash(fr,romfile,romsize); //load directly to flash
+            if(!classic_ram){
+                printf("ROM doesn't match %s on SD reloading ROM\n",romfile);	
+   	        ReadSdToFlash(fr,romfile,romsize); //load directly to flash
+	    }else{
+	        //move rom from A13-A15
+                uint16_t rboffset=rombank << 13;
+                sprintf(RomTitle,"Loading Classic ROM: '%s' for 0x%X bytes offset 0x%X from FLASH! (Ahrrrr)\n\r",romfile,romsize,rboffset);
+                PrintToSelected(RomTitle,1);
+	        ReadSdToFlashOffs(fr,romfile,romsize,rboffset); //load romsize directly to flash
+	        sleep_ms(5);
+	    }
 	    c=CksumFlash(romsize);
 	    WriteRomCsum(c);
         }
 
+        //memory map settings
+        //pre-calculate bank page offsets
+        for(uint8_t bk=0;bk<255;bk++)bkXpagesize[bk]=bk*pagesize;
+        
+        //setup paging for classic ram
+        if(classic_ram){
+	     romdisable=0;
+	     toggle_rom(0);
+	     sprintf(RomTitle,"Using Classic ROM/RAM paging \n\r",romfile);
+             PrintToSelected(RomTitle,1);             
+        }
+
+
         have_ctc = 0;
-//        have_16x50 = 0;
 
   	if (ide == 1 ) {
 		ide0 = ide_allocate("cf");

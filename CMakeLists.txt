@@ -8,7 +8,11 @@
 #  set(PICO_PLATFORM rp2350)
 #  set(PICO_PLATFORM rp2040)
 
-string(APPEND CMAKE_EXE_LINKER_FLAGS "-Wl,--print-memory-usage")
+  string(APPEND CMAKE_EXE_LINKER_FLAGS "-Wl,--print-memory-usage")
+
+  IF(WithDisplay)
+  add_definitions(-DWithDisplay) 
+  ENDIF(WithDisplay) 
 
   cmake_minimum_required(VERSION 3.13)
 
